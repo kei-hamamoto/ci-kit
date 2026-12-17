@@ -6,7 +6,7 @@ on:
   workflow_call:
     inputs:
       mode:
-        description: fast (lint, unit tests, secrets, dependencies) / full (later: integration, E2E, performance)
+        description: "fast = lint, unit tests, secrets, dependencies; full adds integration, E2E and performance later"
         type: string
         default: fast
       kit_ref:
