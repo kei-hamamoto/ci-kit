@@ -1,0 +1,19 @@
+# Copy to .github/workflows/ci.yml in each repository. Do not add steps here: change ci-kit instead.
+name: ci
+on:
+  push:
+    branches: ['feature/**']
+  pull_request:
+    branches: [develop, main, pre-release]
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  ci:
+    uses: kei-hamamoto/ci-kit/.github/workflows/ci.yml@v1
+    with:
+      level: "1"   # fixed here so that a change cannot lower it (0 = only leaked keys stop a change)

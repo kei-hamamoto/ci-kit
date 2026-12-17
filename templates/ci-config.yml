@@ -1,0 +1,3 @@
+# Optional: copy to .ci.yml in the repository root. Without it the level is 0 (only leaked keys stop a change).
+# 0 = record only, 1 = new lint / dependency findings, failing tests and leaked keys stop the change
+level: 1
