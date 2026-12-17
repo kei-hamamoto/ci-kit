@@ -215,3 +215,14 @@ def test_failed_base_comparison_fails_at_level_0(repo, monkeypatch):
     monkeypatch.setattr(m, "_base_worktree", boom)
     rc, data = run_ci(repo, base, level=0)
     assert rc == 1 and data["checks"]["lint"]["broken"]
+
+
+def test_key_followed_by_an_underscore_is_found():
+    from cikit import checks
+    assert checks.redact("x_" + "AKIA" + "ABCDEFGHIJKLMNOP" + "_y") == "x_[aws-access-key]_y"
+
+
+def test_private_key_block_is_removed_as_a_whole():
+    from cikit import checks
+    block = "-----BEGIN PRIVATE KEY-----\nMIIEabc\n-----END PRIVATE KEY-----"
+    assert checks.redact("a " + block + " b") == "a [private-key] b"

@@ -15,3 +15,5 @@ permissions:
 jobs:
   ci:
     uses: kei-hamamoto/ci-kit/.github/workflows/ci.yml@v1
+    with:
+      level: "1"   # fixed here so that a change cannot lower it (0 = only leaked keys stop a change)

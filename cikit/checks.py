@@ -64,19 +64,23 @@ def changed_files(root: Path, base: str | None) -> list[str]:
 # ---------------------------------------------------------------- secrets (static)
 
 SECRET_PATTERNS = [
-    ("aws-access-key", re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}\b")),
-    ("github-token", re.compile(r"(?<![A-Za-z0-9])(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{36}\b|(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{60,}\b")),
-    ("openai-like-key", re.compile(r"(?<![A-Za-z0-9])sk-(?:proj-|ant-)?[A-Za-z0-9_-]{32,}\b")),
-    ("slack-token", re.compile(r"(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{10,}\b")),
+    ("aws-access-key", re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])")),
+    ("github-token", re.compile(r"(?<![A-Za-z0-9])(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{36}(?![A-Za-z0-9])|(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{60,}(?![A-Za-z0-9])")),
+    ("openai-like-key", re.compile(r"(?<![A-Za-z0-9])sk-(?:proj-|ant-)?[A-Za-z0-9_-]{32,}(?![A-Za-z0-9])")),
+    ("slack-token", re.compile(r"(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9])")),
     ("private-key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")),
-    ("discord-bot-token", re.compile(r"(?<![A-Za-z0-9])[MNO][A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,38}\b")),
-    ("google-api-key", re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}\b")),
-    ("stripe-key", re.compile(r"(?<![A-Za-z0-9])(?:sk|rk)_live_[0-9A-Za-z]{24,}\b")),
+    ("discord-bot-token", re.compile(r"(?<![A-Za-z0-9])[MNO][A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,38}(?![A-Za-z0-9])")),
+    ("google-api-key", re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9])")),
+    ("stripe-key", re.compile(r"(?<![A-Za-z0-9])(?:sk|rk)_live_[0-9A-Za-z]{24,}(?![A-Za-z0-9])")),
 ]
 
 
+_PRIVATE_BLOCK = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.DOTALL)
+
+
 def redact(text: str) -> str:
-    """Remove anything that looks like a key from text that will be written out."""
+    """Remove anything that looks like a key from text that will be written out (a private key block as a whole)."""
+    text = _PRIVATE_BLOCK.sub("[private-key]", text)
     for name, pat in SECRET_PATTERNS:
         text = pat.sub(f"[{name}]", text)
     return text
@@ -234,6 +238,9 @@ def deps(root: Path, stacks: list[str]) -> Result:
                     items = data["dependencies"]
                 except (ValueError, KeyError, TypeError) as e:
                     raise CheckError(f"pip-audit が読めない（{req}・{rc}）") from e
+                found = sum(len(d.get("vulns", [])) for d in items)
+                if rc not in (0, 1) or (rc == 1) != (found > 0):   # 1 は「見つかった」。それ以外の失敗・食い違いは止める
+                    raise CheckError(f"pip-audit が正しく終わらない（{req}・{rc}）")
                 for d in items:
                     for v in d.get("vulns", []):
                         r.findings.append(Finding(f"py|{req}|{d.get('name')}|{v.get('id')}", req, 0, f"{d.get('name')} {d.get('version')}：{v.get('id')}"))
@@ -248,6 +255,8 @@ def deps(root: Path, stacks: list[str]) -> Result:
             advs_all = json.loads(out)["advisories"]
         except (ValueError, KeyError, TypeError) as e:
             raise CheckError(f"composer audit が読めない（{rc}）") from e
+        if rc not in (0, 1, 2, 3):   # 1 = 脆弱性あり・2 = 放棄されたパッケージあり（ビットの組み合わせ）
+            raise CheckError(f"composer audit が正しく終わらない（{rc}）")
         for pkg, advs in (advs_all or {}).items():
             for a in (advs.values() if isinstance(advs, dict) else advs):
                 r.findings.append(Finding(f"php|{pkg}|{a.get('advisoryId') or a.get('cve')}", "composer.lock", 0, f"{pkg}：{a.get('advisoryId') or a.get('cve')}"))
@@ -260,6 +269,8 @@ def deps(root: Path, stacks: list[str]) -> Result:
             vulns = json.loads(out)["vulnerabilities"]
         except (ValueError, KeyError, TypeError) as e:
             raise CheckError(f"npm audit が読めない（{rc}）") from e
+        if rc not in (0, 1) or (rc == 1 and not vulns):
+            raise CheckError(f"npm audit が正しく終わらない（{rc}）")
         for name, v in (vulns or {}).items():
             if v.get("severity") not in ("high", "critical"):
                 continue
