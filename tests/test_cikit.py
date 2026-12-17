@@ -181,3 +181,37 @@ def test_combine_fails_when_a_result_is_missing(tmp_path, repo):
     good = repo.parent / "out" / "ci-result.json"
     assert m.main(["--combine", str(good), "--out", str(tmp_path / "c1")]) == 0
     assert m.main(["--combine", str(good), str(tmp_path / "nothing.json"), "--out", str(tmp_path / "c2")]) == 1
+
+
+def test_combine_rejects_incomplete_or_inconsistent_results(tmp_path, repo):
+    base = head(repo)
+    change(repo, "README.md", "x\n")
+    run_ci(repo, base, extra=["--group", "static"])
+    static = repo.parent / "out" / "ci-result.json"
+    assert m.main(["--combine", str(static), "--out", str(tmp_path / "c1")]) == 1      # exec の結果が無い
+    d = json.loads(static.read_text(encoding="utf-8"))
+    d["checks"]["deps"] = {"status": "fail", "new": []}
+    d["checks"]["unit"] = {"status": "pass", "new": []}
+    d["ok"] = True                                                                      # ok と言っていても fail があれば止める
+    p = tmp_path / "fake.json"
+    p.write_text(json.dumps(d), encoding="utf-8")
+    assert m.main(["--combine", str(p), "--out", str(tmp_path / "c2")]) == 1
+
+
+def test_key_after_an_underscore_is_found(repo):
+    base = head(repo)
+    change(repo, "conf.py", "K = 'x_" + "AKIA" + "ABCDEFGHIJKLMNOP" + "'\n")
+    rc, data = run_ci(repo, base, level=0)
+    assert rc == 1 and data["checks"]["secrets"]["new"]
+
+
+@needs_ruff
+def test_failed_base_comparison_fails_at_level_0(repo, monkeypatch):
+    base = head(repo)
+    change(repo, "README.md", "x\n")
+
+    def boom(root, b):
+        raise m.c.CheckError("比べる元（base）を取り出せない")
+    monkeypatch.setattr(m, "_base_worktree", boom)
+    rc, data = run_ci(repo, base, level=0)
+    assert rc == 1 and data["checks"]["lint"]["broken"]

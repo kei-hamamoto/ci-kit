@@ -75,9 +75,9 @@ def _guard(name: str, fn, *args) -> c.Result:
     try:
         return fn(*args)
     except c.CheckError as e:
-        return c.Result(name, "fail", note=str(e))
+        return c.Result(name, "fail", note=str(e), broken=True)
     except Exception as e:  # noqa: BLE001  道具の思わぬ失敗も「通った」にはしない
-        return c.Result(name, "fail", note=f"検査が止まった（{type(e).__name__}）")
+        return c.Result(name, "fail", note=f"検査が止まった（{type(e).__name__}）", broken=True)
 
 
 def _subtract(head: list[c.Finding], base: list[c.Finding]) -> list[c.Finding]:
@@ -106,14 +106,14 @@ def collect(root: Path, base: str | None, group: str) -> tuple[list[str], dict[s
     stacks = detect(root)
     names = GROUPS[group]
     if base and not c.git_ok(root, base):
-        return stacks, {n: c.Result(n, "fail", note="比べる元（base）の commit が無い") for n in names}
+        return stacks, {n: c.Result(n, "fail", note="比べる元（base）の commit が無い", broken=True) for n in names}
     res: dict[str, c.Result] = {}
     files: list[str] = []
     if "lint" in names:
         try:
             files = c.changed_files(root, base)
         except c.CheckError as e:
-            res["lint"] = c.Result("lint", "fail", note=str(e))
+            res["lint"] = c.Result("lint", "fail", note=str(e), broken=True)
     for n in names:
         if n in res:
             continue
@@ -142,7 +142,8 @@ def collect(root: Path, base: str | None, group: str) -> tuple[list[str], dict[s
                         res[n].new = _subtract(res[n].findings, c.deps(wt, detect(wt)).findings)
             except Exception as e:  # noqa: BLE001
                 for n in subtract:
-                    res[n].status, res[n].note = "fail", f"base と比べられない（{e if isinstance(e, c.CheckError) else type(e).__name__}）"
+                    res[n].status, res[n].broken = "fail", True
+                    res[n].note = f"base と比べられない（{e if isinstance(e, c.CheckError) else type(e).__name__}）"
             finally:
                 _drop_worktree(root, wt)
         else:
@@ -156,7 +157,7 @@ def gate(res: dict[str, c.Result], level: int) -> bool:
     for name, r in res.items():
         if r.status == "skip":
             continue
-        if r.status == "fail" and not r.findings and not r.new:   # 道具が動かない・読めない：レベルによらず止める
+        if r.broken or (r.status == "fail" and not r.findings and not r.new):   # 道具が動かない・読めない・比べられない：レベルによらず止める
             ok = False
             continue
         if (r.new or r.status == "fail") and name in BLOCKING[level]:
@@ -173,7 +174,7 @@ def _clean(f: c.Finding) -> dict:
 
 def to_json(stacks, res, level, ok, base) -> dict:
     return {"ok": ok, "level": level, "stacks": stacks, "base": base,
-            "checks": {k: {"name": v.name, "status": v.status, "note": c.redact(v.note), "count": v.count,
+            "checks": {k: {"name": v.name, "status": v.status, "note": c.redact(v.note), "count": v.count, "broken": v.broken,
                            "findings": [_clean(f) for f in v.findings[:500]], "new": [_clean(f) for f in v.new[:500]]}
                        for k, v in res.items()}}
 
@@ -206,8 +207,23 @@ def write(out: Path, data: dict) -> str:
     return text
 
 
+NEEDED = set(GROUPS["all"])
+STATUSES = {"pass", "warn", "fail", "skip"}
+
+
+def _redact_obj(o):
+    if isinstance(o, str):
+        return c.redact(o)
+    if isinstance(o, list):
+        return [_redact_obj(x) for x in o]
+    if isinstance(o, dict):
+        return {k: _redact_obj(v) for k, v in o.items()}
+    return o
+
+
 def combine(paths: list[str]) -> dict:
-    """Merge the results of separate jobs. A missing or unreadable result fails the gate."""
+    """Merge the results of separate jobs. A missing, unreadable or incomplete result fails the gate, and the
+    gate is recomputed from the statuses (a result cannot claim ok while a check failed)."""
     data = {"ok": True, "level": 0, "stacks": [], "base": None, "checks": {}}
     for p in paths:
         try:
@@ -223,7 +239,19 @@ def combine(paths: list[str]) -> dict:
         data["level"] = max(data["level"], int(d.get("level", 0)))
         data["stacks"] = sorted(set(data["stacks"]) | set(d.get("stacks", [])))
         data["base"] = data["base"] or d.get("base")
-        data["checks"].update(checks)
+        for k, v in checks.items():
+            if not isinstance(v, dict) or v.get("status") not in STATUSES or not isinstance(v.get("new", []), list):
+                data["ok"] = False
+                v = {"name": k, "status": "fail", "note": "結果の形が違う", "count": None, "findings": [], "new": []}
+            v = {"name": k, "note": "", "count": None, "findings": [], "new": [], **v}
+            data["checks"][k] = _redact_obj(v)
+    missing = NEEDED - set(data["checks"])
+    if missing:
+        data["ok"] = False
+        data["checks"]["result:missing"] = {"name": "result", "status": "fail", "note": "結果が足りない：" + "・".join(sorted(missing)),
+                                            "count": None, "findings": [], "new": []}
+    if any(v.get("status") == "fail" for v in data["checks"].values()):
+        data["ok"] = False
     return data
 
 

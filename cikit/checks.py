@@ -31,6 +31,7 @@ class Result:
     new: list[Finding] = field(default_factory=list)
     note: str = ""
     count: int | None = None      # e.g. number of tests run
+    broken: bool = False          # the check itself could not run: fails at every level
 
 
 class CheckError(RuntimeError):
@@ -63,14 +64,14 @@ def changed_files(root: Path, base: str | None) -> list[str]:
 # ---------------------------------------------------------------- secrets (static)
 
 SECRET_PATTERNS = [
-    ("aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("github-token", re.compile(r"\b(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{36}\b|\bgithub_pat_[A-Za-z0-9_]{60,}\b")),
-    ("openai-like-key", re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{32,}\b")),
-    ("slack-token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
+    ("aws-access-key", re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}\b")),
+    ("github-token", re.compile(r"(?<![A-Za-z0-9])(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{36}\b|(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{60,}\b")),
+    ("openai-like-key", re.compile(r"(?<![A-Za-z0-9])sk-(?:proj-|ant-)?[A-Za-z0-9_-]{32,}\b")),
+    ("slack-token", re.compile(r"(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{10,}\b")),
     ("private-key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")),
-    ("discord-bot-token", re.compile(r"\b[MNO][A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,38}\b")),
-    ("google-api-key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
-    ("stripe-key", re.compile(r"\b(?:sk|rk)_live_[0-9A-Za-z]{24,}\b")),
+    ("discord-bot-token", re.compile(r"(?<![A-Za-z0-9])[MNO][A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,38}\b")),
+    ("google-api-key", re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}\b")),
+    ("stripe-key", re.compile(r"(?<![A-Za-z0-9])(?:sk|rk)_live_[0-9A-Za-z]{24,}\b")),
 ]
 
 
@@ -196,7 +197,9 @@ _PYTEST_SUMMARY = re.compile(r"(\d+) (passed|failed|errors?)\b")
 
 def unit_python(root: Path) -> Result:
     """Let pytest find the tests. Exit code 5 (no tests) is a warning, anything else that is not 0 fails."""
-    rc, out, _err = run(["python3", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "addopts="], root)
+    rc, out, err = run(["python3", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "addopts="], root)
+    if "No module named pytest" in err:
+        raise CheckError("pytest が無い")
     counts: dict[str, int] = {}
     for n, kind in _PYTEST_SUMMARY.findall(out):
         counts[kind.rstrip("s") if kind.startswith("error") else kind] = counts.get(kind, 0) + int(n)
@@ -274,4 +277,5 @@ def merge(name: str, parts: list[Result]) -> Result:
     out.note = "・".join(p.note for p in parts if p.note)
     if any(p.status == "fail" for p in parts):
         out.status = "fail"
+    out.broken = any(p.broken for p in parts)
     return out
