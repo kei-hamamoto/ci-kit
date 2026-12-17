@@ -11,8 +11,22 @@ Shared CI checks for small repositories. The same command runs on GitHub Actions
 | leaked keys | lines added by the change | same | same |
 | dependency vulnerabilities | pip-audit (`requirements*.txt`) | `composer audit` (`composer.lock`) | `npm audit` (high/critical) |
 
-Only **new** findings fail: lint and dependency findings that already exist on the base commit are subtracted.
-Leaked keys are reported by type and file only; the value is never written to the output.
+Only **new** findings fail: lint and dependency findings that already exist on the base commit are subtracted
+(counted per finding, so one more of the same finding is new). A check that cannot run (tool missing for files
+that need it, unreadable output, base commit missing) fails at every level.
+
+Anything that looks like a key is removed from every output; failing tests are reported by name only.
+
+## Jobs
+
+| job | checks | runs code from the repository |
+|---|---|---|
+| `checks (static)` | leaked keys, lint | no |
+| `checks (exec)` | dependency vulnerabilities, unit tests | yes (installs `requirements*.txt`, runs pytest) |
+| `ci-gate` | combines both results | no |
+
+Require `ci-gate`. The level is fixed by the caller, or the stricter of the base commit's and this commit's
+`.ci.yml`, so a change cannot lower the level it is judged by.
 
 ## Levels (`.ci.yml`)
 

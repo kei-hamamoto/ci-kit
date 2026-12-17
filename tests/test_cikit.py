@@ -35,9 +35,12 @@ def repo(tmp_path):
     return root
 
 
-def run_ci(root, base, level=1):
+def run_ci(root, base, level=1, extra=()):
     out = root.parent / "out"
-    rc = m.main(["--root", str(root), "--base", base, "--level", str(level), "--out", str(out)])
+    args = ["--root", str(root), "--base", base, "--out", str(out), *extra]
+    if level is not None:
+        args += ["--level", str(level)]
+    rc = m.main(args)
     return rc, json.loads((out / "ci-result.json").read_text(encoding="utf-8"))
 
 
@@ -106,3 +109,75 @@ def test_summary_is_short(repo):
     change(repo, "data.json", "{broken")
     run_ci(repo, base)
     assert len((repo.parent / "out" / "summary.ja.md").read_text(encoding="utf-8")) <= m.SUMMARY_MAX + 1
+
+
+@needs_ruff
+def test_one_more_of_the_same_finding_is_new(repo):
+    change(repo, "c.py", "def g():\n    return x\n")            # F821 が 1 件
+    base = head(repo)
+    change(repo, "c.py", "def g():\n    return x\n\n\ndef h():\n    return x\n")   # 同じ指摘が 2 件に
+    rc, data = run_ci(repo, base)
+    assert rc == 1 and len(data["checks"]["lint"]["new"]) == 1
+
+
+def test_missing_base_fails(repo):
+    change(repo, "README.md", "x\n")
+    rc, data = run_ci(repo, "0123456789abcdef0123456789abcdef01234567")
+    assert rc == 1 and all(v["status"] == "fail" for v in data["checks"].values())
+
+
+def test_change_cannot_lower_its_level(repo):
+    change(repo, ".ci.yml", "level: 1\n")
+    base = head(repo)
+    (repo / ".ci.yml").write_text("level: 0\n")
+    change(repo, "app.py", "import os\n\n\ndef f():\n    return 2\n")    # テストを落とす
+    rc, data = run_ci(repo, base, level=None)
+    assert rc == 1 and data["level"] == 1
+
+
+def test_secret_on_a_line_starting_with_plus_plus(repo):
+    base = head(repo)
+    change(repo, "notes.txt", "++" + "AKIA" + "ABCDEFGHIJKLMNOP" + "\n")
+    rc, data = run_ci(repo, base, level=0)
+    assert rc == 1 and data["checks"]["secrets"]["new"]
+
+
+def test_tests_in_a_subdirectory_are_found(repo):
+    base = head(repo)
+    (repo / "src" / "tests").mkdir(parents=True)
+    change(repo, "src/tests/test_more.py", "def test_bad():\n    assert False\n")
+    rc, data = run_ci(repo, base)
+    assert rc == 1 and data["checks"]["unit"]["status"] == "fail"
+
+
+def test_key_in_a_failing_test_message_is_not_written(repo):
+    base = head(repo)
+    key = "AKIA" + "QRSTUVWXYZABCDEF"
+    change(repo, "tests/test_leak.py", f"def test_leak():\n    assert '{key}' == ''\n")
+    run_ci(repo, base, level=0, extra=["--group", "exec"])
+    out = repo.parent / "out"
+    assert key not in (out / "ci-result.json").read_text() and key not in (out / "summary.ja.md").read_text()
+
+
+def test_missing_tool_fails(repo, monkeypatch):
+    base = head(repo)
+    change(repo, "README.md", "x\n")
+    monkeypatch.setattr(m.c, "tool", lambda name: None)
+    rc, data = run_ci(repo, base, level=0, extra=["--group", "static"])
+    assert rc == 1 and data["checks"]["lint"]["status"] == "fail"
+
+
+def test_broken_json_with_a_japanese_name(repo):
+    base = head(repo)
+    change(repo, "設定.json", "{broken")
+    rc, data = run_ci(repo, base)
+    assert rc == 1 and data["checks"]["lint"]["new"]
+
+
+def test_combine_fails_when_a_result_is_missing(tmp_path, repo):
+    base = head(repo)
+    change(repo, "README.md", "x\n")
+    run_ci(repo, base)
+    good = repo.parent / "out" / "ci-result.json"
+    assert m.main(["--combine", str(good), "--out", str(tmp_path / "c1")]) == 0
+    assert m.main(["--combine", str(good), str(tmp_path / "nothing.json"), "--out", str(tmp_path / "c2")]) == 1

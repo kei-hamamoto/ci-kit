@@ -1,14 +1,18 @@
 # Reusable workflow. Each repository calls it from its own .github/workflows/ci.yml (see templates/ci.yml).
-# No secrets are passed in and the token can only read: the checks run on dummy settings only.
+# No secrets are passed in and the token can only read. ci-kit runs from outside the checked repository.
+#   static: leaked keys and lint. Never runs code from the repository.
+#   exec:   dependency vulnerabilities and unit tests. Installs and runs the repository's code, so it is a
+#           separate job: whatever that code does cannot change the static result.
+#   ci-gate: combines both results. This is the check to require.
 name: ci-kit
 
 on:
   workflow_call:
     inputs:
-      mode:
-        description: "fast = lint, unit tests, secrets, dependencies; full adds integration, E2E and performance later"
+      level:
+        description: "Fixed level (0-3). Empty = the stricter of the base commit's and this commit's .ci.yml"
         type: string
-        default: fast
+        default: ""
       kit_ref:
         description: ci-kit version to use
         type: string
@@ -17,23 +21,32 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash   # bash -eo pipefail: a failing step is never hidden by a pipe
+
 jobs:
-  ci-gate:
+  checks:
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [static, exec]   # separate runners: the exec group cannot touch the static result
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Check out the repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           persist-credentials: false
+          path: repo
 
       - name: Check out ci-kit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: kei-hamamoto/ci-kit
           ref: ${{ inputs.kit_ref }}
-          path: .cikit
+          path: kit
           persist-credentials: false
 
       - name: Set up Python
@@ -41,38 +54,101 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install the check tools
-        run: |
-          python -m pip install --disable-pip-version-check -q ruff==0.8.4 pip-audit==2.7.3 pytest==8.3.4
-          for f in requirements.txt requirements-dev.txt; do
-            if [ -f "$f" ]; then python -m pip install -q -r "$f"; fi
-          done
-
       - name: Decide the base commit
         id: base
+        working-directory: repo
         env:
           EVENT: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           BEFORE: ${{ github.event.before }}
+          DEFAULT: ${{ github.event.repository.default_branch }}
         run: |
           base=""
-          if [ "$EVENT" = "pull_request" ]; then base="$PR_BASE";
-          elif [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then base="$BEFORE"; fi
-          if [ -n "$base" ] && ! git cat-file -e "$base^{commit}" 2>/dev/null; then base=""; fi
+          if [ "$EVENT" = "pull_request" ]; then
+            base="$PR_BASE"
+          elif [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            base="$BEFORE"
+          elif [ -n "$DEFAULT" ]; then
+            base="$(git merge-base HEAD "origin/$DEFAULT" 2>/dev/null || true)"   # a new branch: compare with where it started
+          fi
+          if [ -n "$base" ] && ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$base" 2>/dev/null || true   # still missing: cikit fails the run
+          fi
           echo "sha=$base" >> "$GITHUB_OUTPUT"
+
+      - name: Install the tools
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          python -m pip install --disable-pip-version-check -q ruff==0.8.4 pip-audit==2.7.3 pytest==8.3.4
+          if [ "$GROUP" = "exec" ]; then
+            cd repo
+            for f in requirements.txt requirements-dev.txt; do
+              if [ -f "$f" ]; then python -m pip install -q -r "$f"; fi
+            done
+          fi
 
       - name: Run the checks
         env:
           BASE: ${{ steps.base.outputs.sha }}
+          LEVEL: ${{ inputs.level }}
+          GROUP: ${{ matrix.group }}
         run: |
-          args=(--out ci-out)
+          args=(--root "$GITHUB_WORKSPACE/repo" --group "$GROUP" --out "$RUNNER_TEMP/out")
           if [ -n "$BASE" ]; then args+=(--base "$BASE"); fi
-          PYTHONPATH=.cikit python -m cikit "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ -n "$LEVEL" ]; then args+=(--level "$LEVEL"); fi
+          cd "$RUNNER_TEMP"
+          PYTHONPATH="$GITHUB_WORKSPACE/kit" python -P -m cikit "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ci-${{ matrix.group }}
+          path: |
+            ${{ runner.temp }}/out/ci-result.json
+            ${{ runner.temp }}/out/summary.ja.md
+          retention-days: 14
+          if-no-files-found: error
+
+  ci-gate:
+    needs: [checks]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out ci-kit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: kei-hamamoto/ci-kit
+          ref: ${{ inputs.kit_ref }}
+          path: kit
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Get the results
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: ci-*
+          path: ${{ runner.temp }}/results
+        continue-on-error: true
+
+      - name: Combine
+        run: |
+          cd "$RUNNER_TEMP"
+          PYTHONPATH="$GITHUB_WORKSPACE/kit" python -P -m cikit --combine "$RUNNER_TEMP/results/ci-static/ci-result.json" "$RUNNER_TEMP/results/ci-exec/ci-result.json" \
+            --out "$RUNNER_TEMP/out" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Keep the result
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ci-result
-          path: ci-out/
+          path: |
+            ${{ runner.temp }}/out/ci-result.json
+            ${{ runner.temp }}/out/summary.ja.md
           retention-days: 14
