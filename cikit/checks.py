@@ -90,7 +90,8 @@ def _added_lines(diff: str):
     """Added lines of a unified diff, by file. Headers are only recognised outside hunks, so a content line
     that starts with '++' is still checked."""
     cur, in_hunk = "", False
-    for ln in diff.splitlines():
+    for ln in diff.split("\n"):   # 改行だけで分ける（splitlines は垂直タブなどでも分けてしまう）
+        ln = ln.removesuffix("\r")
         if ln.startswith("diff --git "):
             in_hunk = False
             continue
@@ -127,7 +128,7 @@ def secrets(root: Path, base: str | None) -> Result:
             if b"\0" in raw[:8192]:
                 binary += 1
                 continue
-            lines += [(f, t) for t in raw.decode("utf-8", errors="ignore").splitlines()]
+            lines += [(f, t) for t in raw.decode("utf-8", errors="ignore").split("\n")]
         if binary:
             r.note = f"中身が文字でないファイル {binary} 件は見ていない"
     for f, text in lines:

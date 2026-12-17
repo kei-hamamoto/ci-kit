@@ -227,3 +227,10 @@ def test_private_key_block_is_removed_as_a_whole():
     head, tail = "-----BEGIN " + "PRIVATE KEY-----", "-----END " + "PRIVATE KEY-----"   # 文字列を分けて書く（鍵の見張りに掛からないように）
     block = f"{head}\nMIIEabc\n{tail}"
     assert checks.redact("a " + block + " b") == "a [private-key] b"
+
+
+def test_secret_after_a_vertical_tab_is_found(repo):
+    base = head(repo)
+    change(repo, "notes.txt", "text\v" + "AKIA" + "ABCDEFGHIJKLMNOP" + "\n")
+    rc, data = run_ci(repo, base, level=0)
+    assert rc == 1 and data["checks"]["secrets"]["new"]
